@@ -1,5 +1,5 @@
 from langchain_core.prompts import ChatPromptTemplate
-from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_openai import ChatOpenAI
 from langchain_community.chat_models import ChatTongyi
 from datetime import datetime
 from tools_flight import (
@@ -12,9 +12,11 @@ from tools_flight import (
 from primary_assistant_tools import WorkerCompleteOrEscalate
 from langchain_openai import ChatOpenAI
 
-# llm = ChatGoogleGenerativeAI(
-#     model="gemini-2.5-flash-lite-preview-06-17", temperature=0.2
-# )
+# llm = ChatOpenAI(
+  
+  #  model="llama3",      # you pulled llama3 with Ollama
+   # temperature=0.2,)
+
 # llm = ChatOpenAI(model="gpt-4o-mini-2024-07-18", temperature=0.1)
 llm = ChatTongyi(model="qwen-max", temperature=0.1)
 

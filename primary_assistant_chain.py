@@ -1,65 +1,67 @@
+# --- primary_assistant_chain.py (fixed header + setup) ---
+from langchain_core.messages import AIMessage
+
 from typing import Annotated, Literal, Optional, List, Dict, Any
 from typing_extensions import TypedDict, NotRequired
-from langgraph.graph.message import AnyMessage, add_messages
 
-# from langchain_anthropic import ChatAnthropic
-# from langchain_community.tools.tavily_search import TavilySearchResults
-from langchain_tavily import TavilySearch
-from langchain_community.llms import Tongyi
+import os
+from dotenv import load_dotenv
+load_dotenv()  # make sure .env is loaded before creating any clients
+
+from datetime import datetime
+
+from langgraph.graph.message import AnyMessage, add_messages
+from langgraph.types import Command
+
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_core.runnables import Runnable, RunnableConfig
-from langchain_google_genai import ChatGoogleGenerativeAI
-from datetime import datetime
+from langchain_core.tools import tool, InjectedToolCallId
+from langchain_core.messages import ToolMessage
+
+from langchain_openai import ChatOpenAI
+from langchain_tavily import TavilySearch
+# (Removed broken/unused imports of TavilySearchResults / Tongyi / ChatTongyi)
+
+from graph_setup import INTENT_GRAPH
+from intent_model import FlightRequirements
+from flight_model import FlightOfferModel
+
 from tools_flight import (
     fetch_user_flight_information,
     search_flights,
     update_ticket_to_new_flight,
     cancel_ticket,
 )
+
 from primary_assistant_tools import (
     ToFlightAssistant,
     ToTaxiAssistant,
     fetch_user_flight_search_requirement,
     handoff_to_flight_discovery_agent,
     handoff_to_search_req_agent,
-    #  handoff_to_flight_search_agent,
     ToFlightSearchAssistant,
     HandoffToFlightDiscoveryAgent,
     retrieve_booked_flights,
     fetch_discovered_deals_by_requirement_id,
     HandoffToFlightSearchAgent,
 )
-from langchain_openai import ChatOpenAI
-from langchain_community.chat_models import ChatTongyi
-from graph_setup import INTENT_GRAPH
-from langgraph.types import Command
-from langchain_core.tools import tool, InjectedToolCallId
-from langchain_core.messages import ToolMessage
-from intent_model import FlightRequirements
-from flight_model import FlightOfferModel
 
+# --------- helper state types ---------
 
 class FDSnapshot(TypedDict):
     """One discovery attempt's snapshot."""
-
     id: str  # when object is created
     filter_used: NotRequired[Optional[Dict[str, Any]]]
     altered_value: NotRequired[Optional[Dict[str, Any]]]  # the altered filter value
-
-    flights: NotRequired[Optional[List[FlightOfferModel]]]  # filled after serach_flight
-    is_better_deal: NotRequired[Optional[bool]]  # also filled after search_flight
-
+    flights: NotRequired[Optional[List[FlightOfferModel]]]  # filled after search_flight
+    is_better_deal: NotRequired[Optional[bool]]  # filled after search_flight
     comment: NotRequired[Optional[str]]  # filled by revisor
 
 
 class FDSessionInfo(TypedDict):
     """Flight Discovery session state kept on the graph."""
-
     baseline: NotRequired[Optional[FDSnapshot]]
     system_discovered: NotRequired[List[FDSnapshot]] = []
-
-
-# from intent_tools import _replace_req
 
 
 def _replace_req(old, new):
@@ -89,8 +91,6 @@ def resettable_add_messages(prev_val: list[AnyMessage], value):
 
 class State(TypedDict):
     messages: Annotated[list[AnyMessage], add_messages]
-    # user_flight_info: NotRequired[str]
-    # user_taxi_info: NotRequired[str]
     search_requirement_info: NotRequired[str]
 
     # For Intent Elicitation Assistant
@@ -105,7 +105,6 @@ class State(TypedDict):
     # For Flight Discovery Assistant
     flight_discovery_messages: Annotated[list[AnyMessage], resettable_add_messages] = []
     fd_session_info: NotRequired[Annotated[Optional["FDSessionInfo"], _replace_req]]
-    # baseline_flight: NotRequired[Optional[FlightOfferModel]] = None
     baseline_flight_candidates: Annotated[list[FDSnapshot], append_candidate] = []
 
     remaining_steps: NotRequired[int] = 24
@@ -121,91 +120,14 @@ class State(TypedDict):
                     "in_flight_discovery_assistant",
                 ]
             ],
-            update_dialog_stack,  # keeps your custom merge logic
+            update_dialog_stack,
         ]
     ]
 
-
-# A warpper for the chain(node), to add user authentication and response validation
-class Assistant:
-    def __init__(
-        self, runnable: Runnable, messages_key: Optional[str] = None, **kwargs
-    ):
-        # Accept alias `message_key` for forward-compatibility
-        if messages_key is None:
-            alias = kwargs.pop("message_key", None)
-            if alias is not None:
-                messages_key = alias
-
-        self.runnable = runnable
-        self.messages_key = messages_key or "messages"
-
-    def __call__(self, state: State, config: RunnableConfig):
-        msg_key = self.messages_key
-        existing_msgs = state.get(msg_key) or []
-        if not isinstance(existing_msgs, list):
-            existing_msgs = []
-        safe_state = {**state, msg_key: existing_msgs}
-
-        # Retry once if the model returns an empty response with no tool calls
-        max_reprompts = 1
-        attempts = 0
-
-        while True:
-            # Pass through the provided config for tracing/callbacks
-            result = self.runnable.invoke(safe_state, config=config)
-
-            # Robust emptiness check
-            tool_calls = getattr(result, "tool_calls", None)
-            content = getattr(result, "content", None)
-
-            # if llm responsehas content/tool_call
-            def _is_empty():
-                if tool_calls:
-                    return False
-                if content is None:
-                    return True
-                if isinstance(content, str):
-                    return content.strip() == ""
-                if isinstance(content, list):
-                    for part in content:
-                        text = None
-                        if isinstance(part, dict):
-                            text = part.get("text") or part.get("content")
-                        else:
-                            text = getattr(part, "text", None) or getattr(
-                                part, "content", None
-                            )
-                        if isinstance(text, str) and text.strip():
-                            return False
-                    return True
-                return False
-
-            if _is_empty() and attempts < max_reprompts:
-                attempts += 1
-                reprompt = ("user", "Respond with a real output.")
-                safe_state = {
-                    **safe_state,
-                    msg_key: (safe_state.get(msg_key) or []) + [reprompt],
-                }
-                continue
-
-            break
-
-        # update message list in state
-        return {msg_key: result}
-
-
 # --------- primary assistant chain ---------
 
-# llm = ChatAnthropic(model="claude-3-sonnet-20240229", temperature=1)
-# llm = ChatGoogleGenerativeAI(
-#     model="gemini-2.5-flash-lite-preview-06-17", temperature=0.2
-# )
-# llm = ChatOpenAI(model="gpt-4o-mini-2024-07-18", temperature=0.2)
-# llm = ChatOpenAI(model="gpt-4.1-2025-04-14")
-# llm = ChatTongyi(model="qwen-max", temperature=0.2)
-llm = ChatOpenAI(model="gpt-5-mini-2025-08-07")
+# OpenAI model (reads OPENAI_API_KEY from your environment)
+llm = ChatOpenAI(model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"))
 
 primary_assistant_prompt = ChatPromptTemplate.from_messages(
     [
@@ -241,21 +163,20 @@ primary_assistant_prompt = ChatPromptTemplate.from_messages(
     ]
 ).partial(time=datetime.now)
 
-# transfer_to_intent_graph_tool = create_handoff_to_worker_tool(
-#     INTENT_GRAPH,
-#     "Hand off to intent elicitation assistant to help user elicit their requirements on flight tickets"
-#     "task_description: describe the task the intent elicitation assistant should do"
-# )
+# Initialize Tavily using your environment variable (bulletproof)
+tavily_tool = TavilySearch(
+    max_results=1,
+    tavily_api_key=os.getenv("TAVILY_API_KEY")
+)
 
-
-tavily_tool = TavilySearch(max_results=1)
-# primary_assistant_tools = [tavily_tool]
+# Tools available to the main assistant (leave Tavily out unless you want web search in the supervisor)
 primary_assistant_tools = [
     fetch_user_flight_search_requirement,
     retrieve_booked_flights,
     fetch_discovered_deals_by_requirement_id,
 ]
-# worker_assistant_tools = [ToFlightAssistant, ToTaxiAssistant, ToFlightSearchAssistant]
+
+# Worker/handoff tools
 worker_assistant_tools = [
     ToFlightSearchAssistant,
     HandoffToFlightDiscoveryAgent,
@@ -267,4 +188,20 @@ primary_assistant_chain = primary_assistant_prompt | llm.bind_tools(
 )
 
 primary_assistant_tools_names = [tool.name for tool in primary_assistant_tools]
+# --- Back-compat node wrapper expected by graph.py and other agents ---
+from langchain_core.messages import AIMessage  # ensure this import exists at top
+
+def Assistant(chain=primary_assistant_chain, messages_key: str = "messages", **_):
+    """
+    Wrap a runnable/chain so it can be used as a LangGraph node.
+    Supports messages_key (e.g., 'messages', 'flight_discovery_messages', etc.).
+    Ignores extra kwargs for compatibility with other call sites.
+    """
+    def _node(state: State, config: RunnableConfig):
+        ai = chain.invoke(state, config=config)
+        if not isinstance(ai, AIMessage):
+            ai = AIMessage(content=str(ai))
+        # Return an update dict for whichever message list this node should append to
+        return {messages_key: [ai]}
+    return _node
 

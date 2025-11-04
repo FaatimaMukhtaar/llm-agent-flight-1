@@ -2,10 +2,8 @@ import sqlite3
 from datetime import datetime
 import uuid
 import pandas as pd
+import os  # <-- added for absolute path handling
 
-
-# Connect to local SQLite database file (same directory)
-# db_file = "llm-agent-db.db"
 # Convert the flights to present time for our tutorial
 def update_dates(file):
     conn = sqlite3.connect(file)
@@ -53,27 +51,7 @@ def update_dates(file):
     return file
 
 
-# db_file = update_dates("llm-agent-db.db")
-db_file = "llm-agent-db.db"
-# db_file = "llm-agent-db.db"
-# conn = sqlite3.connect(db)
-# cursor = conn.cursor()
-
-
-# -------------------------------
-# INSERT operations
-# -------------------------------
-# Insert single row
-# cursor.execute(
-#     "INSERT INTO taxi_requests (request_id, passenger_id, pickup_location, dropoff_location, pickup_time, ride_status) VALUES (?, ?, ?, ?, ?, ?)",
-#     (
-#         str(uuid.uuid4()),
-#         "3442 587242",
-#         "1445 Guy St, Montreal, Quebec H3H 2L5",
-#         "110 Notre-Dame St W, Montreal, Quebec H2Y 1T1",
-#         datetime(2025, 7, 28, 18, 7, 0),
-#         "to_be_assigned",
-#     ),
-# )
-# conn.commit()
-# conn.close()
+# ✅ Point to your correct SQLite database
+BASE_DIR = os.path.dirname(__file__)
+db_file = os.path.join(BASE_DIR, "travel2.sqlite")
+# If needed, you can run: db_file = update_dates(db_file)

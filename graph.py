@@ -133,16 +133,17 @@ def decision_after_primary_thought(state: State, config: RunnableConfig):
             return FLIGHT_SEARCH_HANDOFF_NODE
         else:
             # print("Primary Assistant ends: Unknown tool name......")
-            return Command(
-                goto=PRIMARY_ASSISTANT,
-                update={
-                    "messages": [
-                        ToolMessage(
-                            content="Tool call failed, tool name not found, do NOT make up tools or parameters! Continue assisting, accounting for the user's input."
-                        )
-                    ]
-                },
+           return Command(
+    goto=PRIMARY_ASSISTANT,
+    update={
+        "messages": [
+            ToolMessage(
+                content="Tool call failed, tool name not found, do NOT make up tools or parameters! Continue assisting, accounting for the user's input."
             )
+        ]
+    },
+)
+
     else:
         # print("Primary Assistant END")
         return END
@@ -289,6 +290,23 @@ register_intent_graph(builder)
 register_fd_baseline_graph(builder)
 register_fd_discovery_graph(builder)
 
-checkpointer = MemorySaver()
-graph = builder.compile(checkpointer=checkpointer)
-graph.get_graph().draw_mermaid_png(output_file_path="graph.png")
+def build_graph(draw_png: bool = False, output_file: str = "graph.png"):
+    """Compile the state graph and optionally write a mermaid PNG.
+
+    This avoids running expensive compilation/drawing at import time.
+    Callers can import this module and call build_graph() when needed.
+    """
+    checkpointer = MemorySaver()
+    graph = builder.compile(checkpointer=checkpointer)
+    if draw_png:
+        try:
+            graph.get_graph().draw_mermaid_png(output_file_path=output_file)
+        except Exception as exc:
+            # Drawing can fail if graphviz/mermaid tooling isn't available; don't crash importers.
+            print(f"graph.py: warning - failed to draw mermaid png: {exc}")
+    return graph
+
+
+if __name__ == "__main__":
+    # When executed directly, compile the graph and write the PNG for convenience.
+    build_graph(draw_png=True)

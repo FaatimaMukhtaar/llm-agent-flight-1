@@ -8,7 +8,7 @@ from langchain_tavily import TavilySearch
 
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_core.runnables import Runnable, RunnableConfig
-from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_openai import ChatOpenAI
 from datetime import datetime
 from tools_flight import (
     fetch_user_flight_information,
@@ -58,9 +58,11 @@ class Assistant:
 
 
 # llm = ChatAnthropic(model="claude-3-sonnet-20240229", temperature=1)
-llm = ChatGoogleGenerativeAI(
-    model="gemini-2.5-flash-lite-preview-06-17", temperature=0.2
+llm = ChatOpenAI(
+    model="llama3",      # you pulled llama3 with Ollama
+    temperature=0.2,
 )
+
 # llm = ChatOpenAI(model="gpt-4o-mini-2024-07-18", temperature=0.2)
 primary_assistant_prompt = ChatPromptTemplate.from_messages(
     [

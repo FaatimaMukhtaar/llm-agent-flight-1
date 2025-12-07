@@ -20,15 +20,6 @@ from primary_assistant_chain import State
 # add this helper near the imports
 from amadeus_api import get_amadeus_client
 
-# def _replace_req(old, new):
-#     return new
-# class IntentElicitationState(AgentState):
-#     """Graph state = standard AgentState + custom FlightRequirements."""
-
-#     flight_requirements: Annotated[Optional["FlightRequirements"], _replace_req] = None
-#     requirement_id: NotRequired[str] = ""
-#     test_counter: NotRequired[int] = 0
-
 
 @tool
 def discover_nearest_airports_for_city(
@@ -478,17 +469,17 @@ def sync_flight_requirements_to_db(
     if cur_req_id == "":
         # create new requirement
         cursor.execute(
-            "INSERT INTO flight_requirements (requirement_id, passenger_id, flight_req_description, departure_airport, arrival_airport, departure_time, budget) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO flight_requirements (requirement_id, passenger_id, departure_airport, arrival_airport, departure_time, budget) VALUES (?, ?, ?, ?, ?, ?)",
             (
                 str(uuid.uuid4()),
                 config.get("configurable", {}).get("passenger_id", None),
-                requirement_description,
                 departure_airport_json,
                 arrival_airport_json,
                 departure_time_ISO,
                 budget_json,
             ),
         )
+        requirement_id = cursor.lastrowid
     else:
         # update existing requirement
         # make sure record exists
@@ -509,10 +500,9 @@ def sync_flight_requirements_to_db(
         else:
             # update existing requirement
             cursor.execute(
-                "UPDATE flight_requirements SET departure_airport = ?, flight_req_description = ?, arrival_airport = ?, departure_time = ?, budget = ? WHERE requirement_id = ?",
+                "UPDATE flight_requirements SET departure_airport = ?, arrival_airport = ?, departure_time = ?, budget = ? WHERE requirement_id = ?",
                 (
                     departure_airport_json,
-                    requirement_description,
                     arrival_airport_json,
                     departure_time_ISO,
                     budget_json,
@@ -529,12 +519,11 @@ def sync_flight_requirements_to_db(
             "messages": [
                 ToolMessage(
                     tool_call_id=state["messages"][-1].tool_calls[0]["id"],
-                    content=f"Flight requirements synced to database",
+                    content=f"Flight requirements synced to database. Requirement ID: {cur_req_id or requirement_id}",
                 )
             ],
         }
     )
-
 
 """
 CREATE TABLE "flight_requirements" (

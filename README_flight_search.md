@@ -1,179 +1,245 @@
-# Flight Search Agent Runner
 
-This project provides two different ways to run the flight search agent for multi-round conversations.
+# ✈️ Gemini Flight Agent Runner
 
-## Files
+A multi-agent flight search & booking system powered by **Gemini**, **LangGraph**, **Streamlit**, and **Amadeus** — supporting multi-turn conversations, database persistence, and both CLI and Web UI modes.
 
-1. **`run_flight_search_agent.py`** - Full-featured runner with graph-based architecture
-2. **`simple_flight_search_runner.py`** - Simplified runner for direct agent interaction
+---
 
-## Prerequisites
+## 📁 Project Files
 
-Make sure you have all the required dependencies installed:
+| File                             | Description                             |
+| -------------------------------- | --------------------------------------- |
+| `app_ui.py`                      | Streamlit web UI (recommended)          |
+| `app_graph.py`                   | Full LangGraph multi-agent orchestrator |
+| `simple_flight_search_runner.py` | Lightweight CLI runner                  |
+| `primary_assistant_tools.py`     | Amadeus + database tool functions       |
+| `setup_final.py`                 | Builds the corrected SQLite schema      |
+| `travel2.sqlite`                 | Auto-generated database (after setup)   |
+
+---
+
+## ⚙️ Prerequisites
+
+### Install dependencies
 
 ```bash
 pip install -r requirement.txt
+pip install streamlit pandas
 ```
 
-You'll also need to set up your OpenAI API key as an environment variable:
+### Configure API keys
+
+Create a `.env` file in the project root:
+
+```ini
+GOOGLE_API_KEY=your-gemini-key
+AMADEUS_API_KEY=your-amadeus-client-id
+AMADEUS_API_SECRET=your-amadeus-client-secret
+AMADEUS_ENV=test
+```
+
+### Initialize the database
 
 ```bash
-export OPENAI_API_KEY="your-api-key-here"
+Remove-Item travel2.sqlite -Force
+python setup_final.py
 ```
 
-## Usage
+---
 
-### Option 1: Simple Runner (Recommended for testing)
+# 🚀 Usage
 
-The simple runner provides a straightforward way to interact with the flight search agent:
+## **Option 1 — Streamlit Web App (Recommended)**
+
+Start the full-featured UI:
+
+```bash
+streamlit run app_ui.py
+```
+
+### ⭐ Features
+
+* Modern browser interface
+* Gemini reasoning (intent extraction, refinement, confirmation)
+* Real-time Amadeus flight search
+* Booking confirmation + DB persistence
+* Saved bookings shown in sidebar
+
+---
+
+## **Option 2 — Simple CLI Runner (For quick testing)**
+
+Run:
 
 ```bash
 python simple_flight_search_runner.py
 ```
 
-**Features:**
-- Direct interaction with the flight search agent
-- Sample flight requirements for testing
-- Simple command interface
-- No complex graph setup required
+### ⭐ Features
 
-**Commands:**
-- `help` - Show available commands
-- `requirements` - Display current flight requirements
-- `clear` - Clear conversation history
-- `sample` - Load sample flight requirements
-- `exit` - Exit the conversation
+* Direct Gemini conversation
+* Sample requirement loading
+* No graph setup required
+* Perfect for debugging
 
-### Option 2: Full Graph Runner
+### Commands
 
-The full runner uses the complete graph architecture:
+```
+help          Show available commands
+requirements  Display current flight requirements
+clear         Clear conversation history
+sample        Load sample flight requirements
+exit          Quit
+```
+
+---
+
+## **Option 3 — Full Graph Runner (Advanced)**
 
 ```bash
-python run_flight_search_agent.py
+python app_graph.py
 ```
 
-**Features:**
-- Complete graph-based architecture
-- Database integration for flight requirements
-- More sophisticated state management
-- Better for production use
+### ⭐ Features
 
-## Sample Conversation
+* Complete LangGraph multi-agent workflow
+* Supervisor + search/booking workers
+* Amadeus API integration
+* Persistent search & booking logs
 
-Here's an example of how to interact with the agent:
+---
+
+# 💬 Sample Conversation (Simple Runner)
 
 ```
-🎯 Simple Flight Search Agent
+🎯 Gemini Flight Agent
 ==================================================
 Choose an option:
 1. Start with sample requirements
 2. Start with empty requirements
 
 Enter your choice (1-2): 1
+```
 
-🚀 Simple Flight Search Agent started!
+```
+🚀 Gemini Flight Agent started!
 💬 You can now have a conversation with the agent.
 📝 Type 'exit' to quit, 'help' for commands.
 ==================================================
 📋 Current Flight Requirements:
 {
-  "departure_airport": {
-    "priority_1": "YUL"
-  },
-  "arrival_airport": {
-    "priority_1": "YYZ"
-  },
-  "departure_time": {
-    "priority_1": ["2024-01-15 10:00:00", "2024-01-22 10:00:00"]
-  },
-  "budget": {
-    "priority_1": 500
-  }
+  "from": "YUL",
+  "to": "YYZ",
+  "date": "2026-01-15",
+  "budget": 500
 }
-==================================================
-
-👤 You: Can you find flights from Montreal to Toronto?
-
-🤖 Agent: I'll search for flights from Montreal (YUL) to Toronto (YYZ) within your specified time window and budget.
-
-🔧 Using tools: ['search_flights']
-
-👤 You: What are the results?
-
-🤖 Agent: Here are the flights I found for you:
-
-**Base Filter Results (Priority 1 criteria):**
-- Flight: AC123, Departure: 2024-01-16 08:30, Arrival: 2024-01-16 10:15
-  - Economy: $450
-  - Business: $650
-
-- Flight: AC456, Departure: 2024-01-18 14:00, Arrival: 2024-01-18 15:45
-  - Economy: $380
-  - Business: $580
-
-Would you like me to search with different criteria or modify any of your requirements?
 ```
 
-## Flight Requirements Structure
+```
+👤 You: Can you find flights from Montreal to Toronto?
 
-The agent works with flight requirements that have priority levels:
+🤖 Agent: Searching flights from YUL → YYZ on 2026-01-15…
+
+🔧 Using tools: ['amadeus_flight_search']
+```
+
+```
+🤖 Agent:
+Here are the flights I found:
+
+- AC123 — Dep 08:30 → Arr 10:15 — $450
+- AC456 — Dep 14:00 → Arr 15:45 — $380
+
+Would you like to book a flight or modify your criteria?
+```
+
+---
+
+# 🧩 Flight Requirements Structure
+
+The agent uses a simple structured format internally:
 
 ```json
 {
-  "departure_airport": {
-    "priority_1": "YUL",  // Most preferred
-    "priority_2": "YHU"   // Alternative option
-  },
-  "arrival_airport": {
-    "priority_1": "YYZ"
-  },
-  "departure_time": {
-    "priority_1": ["2024-01-15 10:00:00", "2024-01-22 10:00:00"],
-    "priority_2": ["2024-01-15 08:00:00", "2024-01-25 18:00:00"]
-  },
-  "budget": {
-    "priority_1": 500,
-    "priority_2": 800
-  }
+  "from": "YUL",
+  "to": "YYZ",
+  "date": "2026-01-15",
+  "budget": 500
 }
 ```
 
-## How It Works
+Requirements can be set using natural language, CLI commands, or the Web UI.
 
-1. **Priority-based Search**: The agent first searches using priority_1 criteria
-2. **Progressive Relaxation**: If results are unsatisfactory, it tries priority_2, priority_3, etc.
-3. **Multi-filter Results**: Presents results from at least 3 different filter combinations
-4. **Interactive Refinement**: Allows users to modify requirements and re-search
+---
 
-## Troubleshooting
+# ⚙️ How It Works
+
+### 🔹 Gemini
+
+* Intent extraction
+* Reasoning
+* Clarification prompts
+* Multi-step conversation handling
+
+### 🔹 LangGraph Multi-Agent Architecture
+
+* Supervisor agent
+* Search worker (Amadeus queries)
+* Booking worker (DB write)
+* Fixed “yes loop” logic
+* Clean state transitions
+
+### 🔹 SQLite Database
+
+Stores:
+
+* Flight search logs
+* Confirmed bookings
+* Flight segments
+* Passenger details
+
+---
+
+# 🛠️ Troubleshooting
 
 ### Common Issues
 
-1. **OpenAI API Key**: Make sure your API key is set correctly
-2. **Database Connection**: The full runner requires a database with flight data
-3. **Dependencies**: Ensure all packages are installed correctly
+* **Missing API Keys** → Ensure `.env` is correctly set
+* **No flight results** → Amadeus Test Mode has limited sample data
+* **Schema errors** → Rebuild DB with `setup_final.py`
+* **Streamlit not launching** → Make sure venv is activated
 
 ### Error Messages
 
-- `❌ Error: Could not load requirements with ID: xxx` - Database connection issue
-- `❌ Error: Invalid datetime value` - Date format issue
-- `🤔 Agent is thinking...` - Normal processing, wait for response
+* ❌ *Missing Gemini/Amadeus key*
+* ❌ *Database schema mismatch*
+* ❌ *Amadeus authentication failed*
+* 🤔 *Agent is thinking…* (normal processing)
 
-## Development
+---
 
-To modify the agent behavior, edit the following files:
+# 👨‍💻 Development Guide
 
-- `flight_search_agent.py` - Main agent logic and tools
-- `intent_model.py` - Flight requirements data model
-- `simple_flight_search_runner.py` - Simple runner interface
-- `run_flight_search_agent.py` - Full graph runner
+Modify these files to change system behavior:
 
-## Database Setup
+| File                             | Purpose                      |
+| -------------------------------- | ---------------------------- |
+| `app_graph.py`                   | Main multi-agent logic       |
+| `primary_assistant_tools.py`     | Database + Amadeus tools     |
+| `simple_flight_search_runner.py` | Quick CLI development runner |
+| `app_ui.py`                      | Streamlit app                |
+| `setup_final.py`                 | Database builder             |
 
-If using the full runner with database integration, ensure you have:
+---
 
-1. SQLite database with flight data
-2. Proper table structure for flights and ticket_flights
-3. Flight requirements table for persistence
+# 🗄️ Database Setup
 
-The simple runner doesn't require database setup and works with in-memory requirements. 
+If using the graph runner or UI, ensure:
+
+* `travel2.sqlite` exists
+* Correct tables are created by `setup_final.py`
+* Streamlit loads and displays saved bookings automatically
+
+The **simple runner does NOT require** any database.
+
+---

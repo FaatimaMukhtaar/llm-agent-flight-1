@@ -1,24 +1,39 @@
-from langchain_openai import ChatOpenAI
-from langchain_core.prompts import ChatPromptTemplate
-from datetime import datetime
+import os
 import uuid
-from primary_assistant_tools import WorkerCompleteOrEscalate
-from langgraph.types import Command
+from datetime import datetime
+from typing import Literal, Optional, Annotated
+
+from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import tool, InjectedToolCallId
+from langchain_core.runnables import RunnableConfig
 from langgraph.prebuilt import InjectedState
-from typing import Literal, Optional, Annotated
+from langgraph.types import Command
+
+# ✅ Gemini backend
+from langchain_google_genai import ChatGoogleGenerativeAI
+
+from primary_assistant_tools import WorkerCompleteOrEscalate
 from amadeus_api import (
     get_amadeus_client,
     normalize_offers_for_tool,
     rank_flights,
 )
 from primary_assistant_chain import FDSnapshot, State, FDSessionInfo
-from langchain_core.runnables import RunnableConfig
 from graph_setup import FD_DISCOVERY_ENTRY_NODE, FD_RETURN_NODE
 from utils import chat_bot_print
 
-llm = ChatOpenAI(model="gpt-5-mini-2025-08-07")
+
+# -------------------------------
+# LLM: Google Gemini
+# -------------------------------
+llm = ChatGoogleGenerativeAI(
+    model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
+    google_api_key=os.getenv("GOOGLE_API_KEY"),
+    temperature=float(os.getenv("GEMINI_TEMPERATURE", "0")),
+    # Important so system prompts are handled correctly in agent-style flows
+    convert_system_message_to_human=True,
+)
 
 
 def _coerce_dt(value):
@@ -45,27 +60,20 @@ def search_flight(
     """
     Search best flight by provided filter criteria, result will be appended to flight candidates.
     Parameters:
-    departure_airport : str
-        IATA/ICAO code, e.g. 'YUL', 'YHU'. Must match exactly. only 1 airport code is allowed at a time.
-    arrival_airport : str
-        IATA/ICAO code, e.g. 'YYZ'. Must match exactly. only 1 airport code is allowed at a time.
-    departure_time : list[datetime]
-        A two-item list [window_start, window_end]. Each item can be a `datetime` or an ISO 8601 string.
-    budget : Optional[int]
-        Optional maximum ticket price. If provided, we filter normalized offers by their `min_amount`.
+    departure_airport : str   (IATA/ICAO, e.g. 'YUL')
+    arrival_airport   : str   (IATA/ICAO, e.g. 'YVR')
+    departure_time    : [start, end] ISO or datetime
+    budget            : Optional[int] max price filter on normalized offers
     """
-
     if not isinstance(departure_time, (list, tuple)) or len(departure_time) != 2:
-        return {
-            "error": "departure_time must be a two-item list: [window_start, window_end]."
-        }
+        return {"error": "departure_time must be [window_start, window_end]."}
 
     try:
         window_start = _coerce_dt(departure_time[0])
         window_end = _coerce_dt(departure_time[1])
     except Exception as e:
         return {"error": f"Invalid departure_time window: {e}"}
-    # Ensure start <= end (swap if user provided reversed order)
+
     if window_start > window_end:
         window_start, window_end = window_end, window_start
 
@@ -78,15 +86,14 @@ def search_flight(
         max_results_per_day=50,
     )
 
-    # Check if offers is an error response
     if isinstance(offers, dict) and offers.get("error"):
         return f"Flight search failed: {offers.get('message', 'Unknown error')}"
 
-    # Ensure offers is a list before normalizing
     if not isinstance(offers, list):
         return f"Unexpected response format from flight search: {type(offers)}"
 
     normalized = normalize_offers_for_tool(offers)
+
     if budget is not None:
         try:
             budget = int(budget)
@@ -103,6 +110,7 @@ def search_flight(
                 if _min_amt(offer) is not None and _min_amt(offer) <= budget
             ]
         except Exception:
+            # If budget parsing fails, just ignore budget filter
             pass
 
     filters_used = {
@@ -119,64 +127,27 @@ def search_flight(
     flight = flight_ranked[0]["flight"] if flight_ranked else None
 
     if flight is None:
-        # print(f"🔧 search_flight tool returning Command with 'No flight found'")
         return {
             "flight_discovery_messages": [
                 ToolMessage(content="No flight found", tool_call_id=tool_call_id)
             ]
         }
-        # return Command(
-        #     update={
-        #         "flight_discovery_messages": [
-        #             ToolMessage(content="No flight found", tool_call_id=tool_call_id)
-        #         ]
-        #     }
-        # )
 
     snapshot_id = str(uuid.uuid4())
     candidate = FDSnapshot(
         id=snapshot_id,
         filter_used=filters_used,
-        flights=[flight] if flight else [],
-    )
-    # Example of using a ternary operator (conditional expression) in Python:
-    # result = value_if_true if condition else value_if_false
-    #
-    # For example, to set a variable 'status' based on whether 'flight' is not None:
-    tool_message = (
-        ToolMessage(content=f"Flight found: {snapshot_id}", tool_call_id=tool_call_id)
-        if flight
-        else ToolMessage(content="No flight found", tool_call_id=tool_call_id)
+        flights=[flight],
     )
 
-    # print(f"🔧 search_flight tool returning Command with candidate ID: {snapshot_id}")
+    tool_message = ToolMessage(
+        content=f"Flight found: {snapshot_id}", tool_call_id=tool_call_id
+    )
+
     return {
         "baseline_flight_candidates": [candidate],
         "flight_discovery_messages": [tool_message],
     }
-    return Command(
-        update={
-            "baseline_flight_candidates": [candidate],
-            "flight_discovery_messages": [tool_message],
-        }
-    )
-
-
-# result = search_flight.invoke(
-#     {
-#         "departure_airport": "YHU",
-#         "arrival_airport": "YTZ",
-#         "departure_time": [
-#             datetime(2025, 8, 15, 12, 0, 0),
-#             datetime(2025, 8, 15, 18, 0, 0),
-#         ],
-#         "budget": 1000,
-#         "tool_call_id": "manual-run-1",  # required because your tool expects InjectedToolCallId
-#         "state": {},
-#         "config": {},
-#     }
-# )
-# print(result)
 
 
 @tool("evaluate_flight")
@@ -188,15 +159,8 @@ def evaluate_flight(
     state: Annotated[State, InjectedState],
 ):
     """
-    Evaluate a flight by providing a comment. this comment should reflect yout thoughts on the flights found, and how to make update the filter to make next flight cheaper.
-
-    Parameters:
-    snapshot_id: str
-        The id of the snapshot to update.
-    comment: str
-        The comment to store in `comment`.
+    Annotate a found flight with a short comment (e.g., how to tweak filters next time).
     """
-    # Pull the current session info safely
     session = state.get("fd_session_info") or {}
     baseline = session.get("baseline") or {}
     system_discovered = session.get("system_discovered") or []
@@ -204,16 +168,13 @@ def evaluate_flight(
     target_id = str(snapshot_id)
     updated = False
 
-    # Update baseline if it matches
     try:
         if baseline and str(baseline.get("id")) == target_id:
             baseline["comment"] = comment
             updated = True
     except AttributeError:
-        # If baseline isn't a dict-like structure, ignore gracefully
         baseline = baseline or {}
 
-    # Otherwise update a matching snapshot in system_discovered
     if not updated and isinstance(system_discovered, list):
         for snapshot in system_discovered:
             try:
@@ -222,20 +183,15 @@ def evaluate_flight(
                     updated = True
                     break
             except AttributeError:
-                # Skip non-dict entries gracefully
                 continue
 
     if updated:
-        # Only include keys that have values to respect the TypedDict's optional fields
         new_info = {}
         if baseline:
             new_info["baseline"] = baseline
         if system_discovered:
             new_info["system_discovered"] = system_discovered
 
-        print(
-            f"🔧 evaluate_flight tool returning Command with updated comment for ID: {target_id}"
-        )
         return {
             "fd_session_info": new_info,
             "flight_discovery_messages": [
@@ -245,38 +201,15 @@ def evaluate_flight(
                 )
             ],
         }
-        return Command(
-            update={
-                "fd_session_info": new_info,
-                "flight_discovery_messages": [
-                    ToolMessage(
-                        content="Updated comment for snapshot: " + target_id,
-                        tool_call_id=tool_call_id,
-                    )
-                ],
-            }
-        )
     else:
         return {
             "flight_discovery_messages": [
                 ToolMessage(
-                    content="No snapshot found in fd_session_info with id: "
-                    + target_id,
+                    content="No snapshot found in fd_session_info with id: " + target_id,
                     tool_call_id=tool_call_id,
                 )
             ],
         }
-        return Command(
-            update={
-                "flight_discovery_messages": [
-                    ToolMessage(
-                        content="No snapshot found in fd_session_info with id: "
-                        + target_id,
-                        tool_call_id=tool_call_id,
-                    )
-                ]
-            }
-        )
 
 
 @tool
@@ -289,13 +222,7 @@ def finalize_baseline(
     config: RunnableConfig,
 ) -> Command[Literal[FD_DISCOVERY_ENTRY_NODE, FD_RETURN_NODE]]:
     """
-    End the baseline flight discovery process by providing the best flight's id from flight candidates.
-    Generate a short and concise comment to the subsequent assistant who take your advice and apply new filter to find cheaper flights.
-    Parameters:
-    best_candidate_id: str
-        The id of the best flight candidate you choose.
-    comment: str
-        comment should 1) give context: reflect your thoughts on the baseline filter used and baseline flight chosen, 2) give direction: suggestion on how to improve the filter to find cheaper flights(suggestion must be made based on availabel filter criteria in FlightRequirements).
+    Choose the best baseline flight (by id) and hand off to the discovery stage.
     """
     candidates = state.get("baseline_flight_candidates", [])
     matched = [c for c in candidates if str(c.get("id")) == str(best_candidate_id)]
@@ -311,26 +238,10 @@ def finalize_baseline(
                 )
             ],
         }
-        return Command(
-            goto=FD_RETURN_NODE,
-            update={
-                "flight_discovery_messages": [
-                    ToolMessage(
-                        content=(
-                            "No candidate flight found for provided best_candidate_id: "
-                            + str(best_candidate_id)
-                        ),
-                        tool_call_id=tool_call_id,
-                    )
-                ]
-            },
-        )
 
     baseline_snapshot["comment"] = comment
-
     new_fd_session_info = FDSessionInfo(baseline=baseline_snapshot)
 
-    # print(f"🔧 finalize_baseline tool returning Command with updated fd_session_info")
     chat_bot_print(
         "Flight discovery stage finished. Start discovery stage.",
         is_human_msg=False,
@@ -354,31 +265,19 @@ fd_baseline_prompt = ChatPromptTemplate.from_messages(
     [
         (
             "system",
-            "You are a baselineflight discovery agent. Your job is: to take user's FlightRequirements as filter criteria, trying out different combinations of filter criteria to find the best flight for user.\n"
-            # "You are a flight discovery agent. Your job is: come up with system-recommended search criteria base on user's basic search criteria, and find flights with lower price for user.\n"
+            "You are a baseline flight discovery agent. Take the user's FlightRequirements and try "
+            "different combinations to find the best flight.\n"
             "CONTEXT:\n"
-            "Flight Search Requirement: is a filter user specifies to search for flights. Each search critria has a priority level(priority_1, priority_2), this priority level is used to determine a requirements value's importance/preference to user.\n"
-            "Requirement with smaller number(e.g. priority_1) is user's most preferred/highest need. requirement with larger number(e.g. priority_4) is user's least preferred/lowest need.\n"
+            "Flight Search Requirement: a filter with priority levels (lower number = higher preference).\n"
             "Flight Requirements:\n{flight_requirements}\n"
             "Current flight candidates: {baseline_flight_candidates}\n"
             "Current time: {time}\n\n"
-            "Flight Discovery Process:\n"
-            "step 1: search flight with base filter: the filter applies only priority_1 criteria/requirements.\n"
-            "if base filter returns a result(shown in flight candidates), it's the best flight, start the finalizing baseline process.\n"
-            "step 2: if no results returned from step 1, search flights with new filters by only modifying 1 criteria to new priority level at a time."
-            "for example, change departure time from priority_1 to priority_2, and keep rest of filter same as base filter. next time, change departure time from priority_2 to priority_3. In this process, all filter criterias must remain in priority_1, change only 1 criteria at a time.\n"
-            "repeat this process until you have used every criteria and priority level in FlightRequirements once.\n"
-            "if flights found in flight candidates, start the finalizing baseline process.\n"
-            "step 3: if still no flights returned from step 2. you can apply any combination of filter criteria to find flight. you are not restricted to only changing 1 filter criteria like step 2, you can change multiple filter criteria at a time.\n"
-            "step 4: make 3 more attempts to find flights, if still no flights returned, call WorkerCompleteOrEscalate and abort the task.\n"
-            "if you find flights from candidates, start the finalizing baseline process\n"
-            "Finalizing Baseline Process:\n"
-            "among all the 'flight candidates' you see, use your common sense to selcet a best flight for user as baseline. call finalize_baseline, and provide a comment.\n"
-            "after 'finalize_baseline' called, job will be handed off to a subsequent assistant who will take baseline filter and flihgt as reference, apply filter criteria NOT in baseline filter to find better flights.\n"
-            "Rules:\n"
-            "- You must only search flights using the filter criteria in FlightRequirements, do not make up any filter criteria.\n"
-            "- You do not need to present the flight candidates to user, just keep searching flights until you have found the best flight.\n"
-            "- the comment you provide in 'finalize_baseline' should be short and concise, should not give technical details like 'priority_1', 'base filter' or exact filter values, you should only give a high level overview and guidance, for example: 'consider a much later departure time, current departure time is too early'\n",
+            "Process:\n"
+            "1) Search with base filter (top preferences). If results, proceed to finalize baseline.\n"
+            "2) If none, alter one criterion at a time to the next preference level; iterate.\n"
+            "3) If still none, adjust multiple criteria.\n"
+            "4) Make ~3 more attempts; if still nothing, call WorkerCompleteOrEscalate and abort.\n"
+            "When finalizing, pick the best candidate and call finalize_baseline with a short, natural comment.\n",
         ),
         ("placeholder", "{flight_discovery_messages}"),
     ]
@@ -392,23 +291,16 @@ def worker_complete_or_escalate(
     *,
     tool_call_id: Annotated[str, InjectedToolCallId],
 ):
-    """
-    A tool to mark the current task as completed and/or to escalate control of the dialog to the primary assistant,
-    who can re-route the dialog based on the user's needs.
-    You must call this tool when you have completed the current task.
-    example 1: "cancel": True, "reason": "User changed their mind about the current task.",
-    example 2: "cancel": False, "reason": "I have fully completed the task: <task_description>",
-    example 3: "cancel": True, "reason": "I need help to search the user's emails or calendar for more information.",
-    """
-    print(
-        f"🔧 worker_complete_or_escalate tool called with cancel: {cancel}, reason: {reason}"
-    )
+    """Mark the task complete and/or escalate back to the supervisor."""
+    print(f"🔧 worker_complete_or_escalate called. cancel={cancel}, reason={reason}")
     return
 
 
 baseline_tools = [
     search_flight,
-    WorkerCompleteOrEscalate,
+    WorkerCompleteOrEscalate,  # imported tool (kept for compatibility)
     finalize_baseline,
 ]
+
+# ✅ Gemini: bind tools directly on the Gemini chat model
 flight_discovery_chain = fd_baseline_prompt | llm.bind_tools(baseline_tools)

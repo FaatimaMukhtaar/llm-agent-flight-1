@@ -1,15 +1,15 @@
-from typing import Annotated, Literal, Optional
+from typing import Annotated, Literal, List, Optional
 from typing_extensions import TypedDict
-from langgraph.graph.message import AnyMessage, add_messages
+import os
+from datetime import datetime
 
-# from langchain_anthropic import ChatAnthropic
-# from langchain_community.tools.tavily_search import TavilySearchResults
-from langchain_tavily import TavilySearch
+from langgraph.graph.message import AnyMessage, add_messages
 
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_core.runnables import Runnable, RunnableConfig
-from langchain_openai import ChatOpenAI
-from datetime import datetime
+from langchain_community.chat_models import ChatOllama  # ✅ use Ollama backend
+from langchain_tavily import TavilySearch
+
 from tools_flight import (
     fetch_user_flight_information,
     search_flights,
@@ -17,75 +17,100 @@ from tools_flight import (
     cancel_ticket,
 )
 
-from langchain_openai import ChatOpenAI
-
-
-def update_dialog_stack(prev_val: list[str], value: str):
-    if value is "pop":
+# -----------------------------
+# Dialog state helpers & schema
+# -----------------------------
+def update_dialog_stack(prev_val: List[str], value: List[str]):
+    # push/pop semantics for dialog state stack
+    if value == ["pop"]:
         return prev_val[:-1]
-    return prev_val + [value]
+    return prev_val + value
 
 
 class State(TypedDict):
     messages: Annotated[list[AnyMessage], add_messages]
     user_info: str
     dialog_state: Annotated[
-        Literal["primary_assistant", "flight_assistant"],
+        List[
+            Literal[
+                "primary_assistant",
+                "flight_assistant",
+            ]
+        ],
         update_dialog_stack,
     ]
 
 
-# A warpper for the chain(node), to add user authentication and response validation
+# ---------------------------------------
+# Chain wrapper with basic response guard
+# ---------------------------------------
 class Assistant:
     def __init__(self, runnable: Runnable):
         self.runnable = runnable
 
     def __call__(self, state: State, config: RunnableConfig):
+        # retry once if the model outputs nothing
         while True:
-            # feeding State to chain, State has "messages" and "user_info", which will be appended to system prompt
-            result = self.runnable.invoke(state)
-            # If the LLM happens to return an empty response, we will re-prompt it for an actual response.
-            if not result.tool_calls and (
-                not result.content
-                or isinstance(result.content, list)
-                and not result.content[0].get("text")
-            ):
+            result = self.runnable.invoke(state, config=config)
+            content_ok = bool(getattr(result, "content", None))
+            tool_calls = getattr(result, "tool_calls", None)
+
+            if not tool_calls and (not content_ok or (isinstance(result.content, list)
+                and not (result.content and result.content[0].get("text")))):
                 messages = state["messages"] + [("user", "Respond with a real output.")]
                 state = {**state, "messages": messages}
-            else:
-                break
-        return {"messages": result}
+                continue
+            break
+        return {"messages": [result]}
 
 
-# llm = ChatAnthropic(model="claude-3-sonnet-20240229", temperature=1)
-llm = ChatOpenAI(
-    model="llama3",      # you pulled llama3 with Ollama
-    temperature=0.2,
+# -----------------------------
+# LLM setup (Ollama local)
+# -----------------------------
+# Ollama runs locally; no API key or base_url needed.
+MODEL_NAME = os.getenv("OPENAI_MODEL", "qwen2.5:7b-instruct")
+TEMPERATURE = float(os.getenv("OPENAI_TEMPERATURE", "0.2"))
+
+llm = ChatOllama(
+    model=MODEL_NAME,
+    temperature=TEMPERATURE,
 )
 
-# llm = ChatOpenAI(model="gpt-4o-mini-2024-07-18", temperature=0.2)
+# -----------------------------
+# Prompt
+# -----------------------------
 primary_assistant_prompt = ChatPromptTemplate.from_messages(
     [
         (
             "system",
-            """You are a helpful customer support assistant for Swiss Airlines. 
-            Use the provided tools to search for flights, company policies, and other information to assist the user's queries. 
-            When searching, be persistent. Expand your query bounds if the first search returns no results. 
-            If a search comes up empty, expand your search before giving up.
-            \n\nCurrent user:\n<User>\n{user_info}\n</User>
-            \nCurrent time: {time}.""",
+            (
+                "You are a helpful customer support assistant for Swiss Airlines. "
+                "Use the provided tools to search for flights, company policies, and other information to assist the user's queries. "
+                "When searching, be persistent—expand your query bounds if the first search returns no results. "
+                "If a search comes up empty, expand your search before giving up.\n\n"
+                "Current user:\n<User>\n{user_info}\n</User>\n"
+                "Current time: {time}."
+            ),
         ),
-        # ("placeholder", "{messages}"),
         MessagesPlaceholder(variable_name="messages"),
     ]
-).partial(time=datetime.now)
+).partial(time=datetime.now().isoformat())
 
-tavily_tool = TavilySearch(max_results=1)
-safe_tools = [tavily_tool, fetch_user_flight_information, search_flights]
-sensitive_tools = [update_ticket_to_new_flight, cancel_ticket]
-part_1_assistant_chain = primary_assistant_prompt | llm.bind_tools(
-    sensitive_tools + safe_tools
+# -----------------------------
+# Tools
+# -----------------------------
+tavily_tool = TavilySearch(
+    max_results=1,
+    tavily_api_key=os.getenv("TAVILY_API_KEY"),
 )
 
+safe_tools = [tavily_tool, fetch_user_flight_information, search_flights]
+sensitive_tools = [update_ticket_to_new_flight, cancel_ticket]
+
+# ❗ Ollama doesn’t support OpenAI-style tool calls yet,
+# so disable automatic tool binding for now.
+part_1_assistant_chain = primary_assistant_prompt | llm  # no .bind_tools()
+
+# optional: manual tool lists for later use
 safe_tools_names = [tool.name for tool in safe_tools]
 sensitive_tools_names = [tool.name for tool in sensitive_tools]

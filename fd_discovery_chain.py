@@ -1,57 +1,66 @@
-from langchain_openai import ChatOpenAI
-from langchain_core.prompts import ChatPromptTemplate
-from datetime import datetime
+from __future__ import annotations
+
+import os
+import json
 import uuid
-from primary_assistant_tools import WorkerCompleteOrEscalate
-from langgraph.types import Command
+from operator import itemgetter
+from typing import Optional, Literal, Annotated
+from datetime import datetime
+
+from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import tool, InjectedToolCallId
+from langchain_core.runnables import RunnableConfig, RunnableLambda
 from langgraph.prebuilt import InjectedState
-from typing import Optional, Dict, Any, Annotated
-from fd_baseline_chain import search_flight, evaluate_flight, _coerce_dt
+from langgraph.types import Command
+
+# ✅ Gemini backend
+from langchain_google_genai import ChatGoogleGenerativeAI
+
+# ---- Local imports from your project
+from fd_baseline_chain import _coerce_dt  # reuse the datetime parsing helper
 from primary_assistant_chain import FDSnapshot, State, FDSessionInfo
-from langchain_core.runnables import RunnableConfig
-import json
-from langchain_core.runnables import RunnableLambda
-from operator import itemgetter
 from amadeus_api import (
     get_amadeus_client,
     normalize_offers_for_tool,
     rank_flights,
 )
+from graph_setup import FD_DISCOVERY_ENTRY_NODE, FD_RETURN_NODE
 from utils import chat_bot_print
 
-# llm = ChatOpenAI(model="gpt-5-mini-2025-08-07")
-llm = ChatOpenAI(model="gpt-5-mini-2025-08-07")
+# ---------------------------
+# LLM: Google Gemini
+# ---------------------------
+llm = ChatGoogleGenerativeAI(
+    model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
+    google_api_key=os.getenv("GOOGLE_API_KEY"),
+    temperature=float(os.getenv("GEMINI_TEMPERATURE", "0")),
+    # Important for agent-style behavior (system → human)
+    convert_system_message_to_human=True,
+)
 
-
-# ---- selectors from State
+# ---------------------------
+# Helpers to make snapshots JSON-safe for the prompt
+# ---------------------------
 def _to_jsonable(value):
     """Recursively convert objects (e.g., Pydantic models, datetimes) to JSON-serializable types."""
     try:
-        # Pydantic v2 models
         if hasattr(value, "model_dump"):
-            return value.model_dump(mode="json")
+            return value.model_dump(mode="json")  # Pydantic v2
     except Exception:
         pass
 
-    # Datetime handling
     if isinstance(value, datetime):
         try:
             return value.isoformat(sep=" ")
         except Exception:
             return str(value)
 
-    # Containers
     if isinstance(value, dict):
         return {k: _to_jsonable(v) for k, v in value.items()}
     if isinstance(value, (list, tuple, set)):
-        return [
-            _to_jsonable(v)
-            for v in (list(value) if not isinstance(value, list) else value)
-        ]
+        return [_to_jsonable(v) for v in list(value)]
 
-    # Primitives or unknowns
     return value
 
 
@@ -76,57 +85,48 @@ def extract_current_flight_snapshot(state: State) -> str:
 
 
 fd_prompt_inputs = {
-    # pass through the running message thread for this assistant
     "flight_discovery_messages": itemgetter("flight_discovery_messages"),
-    # computed fields (to strings) from selectors above
     "baseline_flight_snapshot": RunnableLambda(extract_baseline_flight_snapshot),
     "current_flight_snapshot": RunnableLambda(extract_current_flight_snapshot),
 }
 
-
+# ---------------------------
+# Prompt
+# ---------------------------
 fd_discovery_prompt = ChatPromptTemplate.from_messages(
     [
         (
             "system",
-            "You are a flight Recommendation agent. Your job is: to take user's baseline filter, coming up with new system-recommended filter criteria(values) to find cheaper flights for user.\n"
-            "You will repeatedly do step 1) propose new filter and search fligths ('update_filter_and_search_flight').  2) evaluate/review your previous serach process('evaluate_flight'). You will not notify user your progress, keep working until you are told to stop\n"
+            "You are a flight Recommendation agent. Your job: take the user's baseline filter and propose "
+            "new system-recommended criteria to find cheaper flights.\n"
+            "You will iterate: (1) propose and search ('update_filter_and_search_flight'), "
+            "(2) reflect ('evaluate_flight'). Do not notify the user; keep working until told to stop.\n\n"
             "CONTEXT:\n"
-            # "baseline_filter: is the filter used to find the so far the best flight for user, you will work base on base filter, introduce new filter values to this baseline filter to find a cheaper flight.\n"
-            # "baseline_flight: is the flight found by baseline filter, your goal is to find a flight cheaper than baseline flight.\n"
-            # "system_discovered: is the list of flights you have found so far.\n"
-            # "filter_in_use: is the filter you are using to find a cheaper flight, you will update this filter to find a cheaper flight.\n"
-            # "flights_found: is the list of flights found using the filter_in_use.\n"
-            "- snapshot: contains the information of a flight search attempt, including filter_used, flights(flights returned by filter_used), comment, is_better_deal(whether the flights found are cheaper than baseline flight)\n"
-            "- 'baseline_flight_snapshot' is the benchmark snapshot of so far the best fit flight for user, you will keep working on basis of this baseline filter, introduce new filter values to find a cheaper flight than baseline flight\n"
-            "'baseline_flight_snapshot' is the best-fit for user, but it may not be the cheapest flight for user. So you only have 1 goal: find a cheaper flight than baseline flight\n"
-            "- 'current_flight_snapshot' is the snapshot of the current flight search attempt, which relfect your latest changes to the filter and flights found\n"
+            "- snapshot: one attempt (filter_used, flights, comment, is_better_deal).\n"
+            "- 'baseline_flight_snapshot' is the benchmark; beat its price.\n"
+            "- 'current_flight_snapshot' is the latest attempt.\n"
             "Current time: {time}\n\n"
             "<baseline_flight_snapshot>{baseline_flight_snapshot}</baseline_flight_snapshot>\n"
-            # "system_discovered: {system_discovered}\n\n"
-            "<current_flight_snapshot>{current_flight_snapshot}</current_flight_snapshot>\n"
-            "Flight Recommendation Process:\n"
-            "step 1: recommend new filter values and search for flights by calling 'update_filter_and_search_flight' with your proposed filter values, after this, <current_flight_snapshot> will be updated with the filter you proposed(filter_used), and flights(if any) found.\n"
-            "To propose a new filter: Use your common sense + analysis of comments from previous search snapshot, propose a new filter that is likely to find a cheaper flight than baseline flight.\n"
-            "For example, if the baseline filter's departure_time is today, then you may suggest changing the departure_time to a day in the future, since flights departing further ahead may be priced lower than near-term departures.\n"
-            "For example, if the baseline filter's departure_airport/arrival_airport is a small airport, then you may suggest changing the departure_airport/arrival_airport to a large hub airport nearby, since flights departing from larger airports may be priced lower than small airports.\n"
-            "For example, if you discovered from orevious searches that you are not getting any flights by updating the departure_time, then you may suggest changing the airport\n"
-            "Step 2: evaluate the new flights found and filter used; with filter proposed and flights searched, review them. Call 'evaluate_flight', and provide a thoughts on the <current_flight_snapshot>, this comment will be used as a guidance for future search attempt.\n"
-            "Repeating step 1 and step 2, until you are told to stop.\n"
+            "<current_flight_snapshot>{current_flight_snapshot}</current_flight_snapshot>\n\n"
+            "Process:\n"
+            "Step 1: Propose filter and call 'update_filter_and_search_flight'. Use prior attempts' insights.\n"
+            "Step 2: Review and call 'evaluate_flight' with concise guidance.\n"
+            "Repeat Steps 1–2.\n\n"
             "Rules:\n"
-            "- You should suggest new filter value(s) that is likely to find a cheaper flight than baseline flight."
-            "- Searching should be persistent. Expand your query bounds if the first search returns no results."
-            "- Keep trying in same direction(e.g expanding departure_time windows) at least 3 times before working on other directions.(e.g. changin deaprture airport)"
-            "- once you have successfully found cheaper flights for 2 times in the same direction(e.g. expanding departure_time windows), you must change the direction to keep searching(e.g. changing departure_airport/arrival_airport)\n"
-            "- When proposing new filter, start by making small changes to the baseline filter, and then gradually increase the changes to find a cheaper flight. For example, start by only changing 1 filter value, and then gradually increase the changes to find a cheaper flight.\n"
-            "- When reviewing the current_flight_snapshot, you should 1) generate yout reflection and insights on the <current_flight_snapshot>, 2) give advice on how to improve the filter to find a cheaper flight, do not propose filter value directly, just give general guidanve on the direction to improve the filter. \n"
-            "- You do not need to present the flight candidates to user, just keep searching\n"
-            "- When you want to serach new airports, always use 'discover_nearest_airports_for_city' tool to confirm the exact airport info before using it in your filter.\n",
+            "- Aim for cheaper than baseline.\n"
+            "- Be persistent; expand bounds if empty results.\n"
+            "- Try a direction ~3 times before switching; after 2 cheaper wins in a direction, try a new angle.\n"
+            "- Start small; broaden if needed.\n"
+            "- Use natural language; do not expose internal jargon.\n"
+            "- For airport changes, call 'discover_nearest_airports_for_city' to verify IATA codes.",
         ),
         ("placeholder", "{flight_discovery_messages}"),
     ]
 ).partial(time=datetime.now().isoformat())
 
-
+# ---------------------------
+# Tools
+# ---------------------------
 @tool
 def update_filter_and_search_flight(
     departure_airport: str,
@@ -140,26 +140,22 @@ def update_filter_and_search_flight(
 ):
     """
     Step 1: update the filter_used in current_flight_snapshot, and search for flights with the new filter criteria.
+
     Parameters:
-    departure_airport : str
-        IATA/ICAO code, e.g. 'YUL', 'YHU'. Must match exactly. only 1 airport code is allowed at a time.
-    arrival_airport : str
-        IATA/ICAO code, e.g. 'YYZ'. Must match exactly. only 1 airport code is allowed at a time.
-    departure_time : list[datetime]
-        A two-item list [window_start, window_end]. Each item can be a `datetime` or an ISO 8601 string.
-    reason: str
-        A short and concise reason on why you are proposing this filter.
+      departure_airport : str  IATA/ICAO code, e.g. 'YUL'
+      arrival_airport   : str  IATA/ICAO code, e.g. 'YVR'
+      departure_time    : [start, end] (datetime or ISO strings)
+      budget            : Optional[int] max price
+      why_this_filter   : str  short reason for proposing this filter
     """
-    # print(
-    #     f"----update_filter_and_search_flight: {departure_airport} {arrival_airport} {departure_time} {budget}----"
-    # )
-    # print(f" -- {why_this_filter} --")
-    chat_bot_print(
-        f"Attempt:\n {why_this_filter}",
-        is_human_msg=False,
-    )
+    chat_bot_print(f"Attempt:\n {why_this_filter}", is_human_msg=False)
+
     session_info = state.get("fd_session_info") or {}
     system_discovered = session_info.get("system_discovered") or []
+    if not system_discovered:
+        # Ensure at least a current snapshot stub
+        system_discovered.append({"id": str(uuid.uuid4())})
+        session_info["system_discovered"] = system_discovered
     cur_snapshot = system_discovered[-1]
 
     try:
@@ -167,7 +163,6 @@ def update_filter_and_search_flight(
         window_end = _coerce_dt(departure_time[1])
     except Exception as e:
         return {"error": f"Invalid departure_time window: {e}"}
-    # Ensure start <= end (swap if user provided reversed order)
     if window_start > window_end:
         window_start, window_end = window_end, window_start
 
@@ -203,20 +198,29 @@ def update_filter_and_search_flight(
                 and getattr(offer, "min_amount", None) <= budget
             ]
         except Exception:
+            # ignore budget filter error, keep all normalized offers
             pass
+
     flight_ranked = rank_flights(new_filter, normalized, 5)
     flights_found = [f["flight"] for f in flight_ranked]
     num_flights_found = len(flights_found)
 
     baseline_snapshot = session_info.get("baseline") or {}
-    baseline_flight = baseline_snapshot.get("flights")[0]
-    baseline_price = getattr(baseline_flight, "min_amount", None)
-    better_flights = [f for f in flights_found if f.get("min_amount") < baseline_price]
-    if len(better_flights) > 0:
+    baseline_flight = (baseline_snapshot.get("flights") or [None])[0]
+    baseline_price = getattr(baseline_flight, "min_amount", None) if baseline_flight else None
+
+    better_flights = [
+        f
+        for f in flights_found
+        if getattr(f, "min_amount", None) is not None
+        and (baseline_price is None or f.min_amount < baseline_price)
+    ]
+
+    if better_flights:
         cur_snapshot["flights"] = better_flights
         cur_snapshot["is_better_deal"] = True
         tool_message = ToolMessage(
-            content=f"{len(better_flights)} flights found that are better than baseline flight. using filter: {new_filter}",
+            content=f"{len(better_flights)} flights found that are better than baseline. filter: {new_filter}",
             tool_call_id=tool_call_id,
         )
         return Command(
@@ -226,10 +230,10 @@ def update_filter_and_search_flight(
             }
         )
     else:
-        cur_snapshot["flights"] = []
+        cur_snapshot["flights"] = flights_found
         cur_snapshot["is_better_deal"] = False
         tool_message = ToolMessage(
-            content=f"{num_flights_found} flights found, but {len(better_flights)} are cheaper than baseline flight. using filter: {new_filter}",
+            content=f"{num_flights_found} flights found; 0 cheaper than baseline. filter: {new_filter}",
             tool_call_id=tool_call_id,
         )
         return Command(
@@ -240,23 +244,6 @@ def update_filter_and_search_flight(
         )
 
 
-# update_filter_and_search_flight.invoke(
-#     {
-#         "departure_airport": "YUL",
-#         "arrival_airport": "YTZ",
-#         "departure_time": [
-#             datetime(2025, 8, 17, 0, 0, 0),
-#             datetime(2025, 8, 17, 23, 59, 59),
-#         ],
-#         "budget": 1000,
-#         "why_this_filter": "debugging.....",
-#         "tool_call_id": "manual-run-1",  # required because your tool expects InjectedToolCallId
-#         "state": {},
-#         "config": {},
-#     }
-# )
-
-
 @tool
 def discover_nearest_airports_for_city(
     city_keyword: str,
@@ -264,16 +251,11 @@ def discover_nearest_airports_for_city(
     tool_call_id: Annotated[str, InjectedToolCallId],
 ):
     """
-    Given a keyword of city or airport, return 1) airport related to the keyword. 2) the top 5 nearest airports around it.
-    Use this tool to get information(IATA code) about an airport.
-    Parameters:
-    city_keyword: str
-        A keyword of city or airport. for example: "Toronto", "Billy Bishop".
-
-    Return: a dict with keys: {"airport_found": {...}, "airports_nearby": [...]}
+    Given a city/airport keyword, return:
+      1) the most relevant airport,
+      2) the top 5 nearest airports around it.
     """
     client = get_amadeus_client()
-    # 1) Find airports related to city
     airports = client.airport_search(keyword=city_keyword, limit=50)
     if not airports:
         return Command(
@@ -287,8 +269,6 @@ def discover_nearest_airports_for_city(
             }
         )
 
-    # Filter to those in the exact city if we can infer city name match; otherwise keep all
-    # Choose 'biggest' by travelers_score desc, fallback by presence
     def _score(a):
         s = a.get("travelers_score")
         return -int(s) if isinstance(s, (int, float)) else 0
@@ -310,13 +290,11 @@ def discover_nearest_airports_for_city(
             }
         )
 
-    # 2) Nearest airports by flights score, limit 5
     nearest = client.nearest_airport_search(
         latitude=float(base_lat),
         longitude=float(base_lon),
         limit=5,
         radius_km=150,
-        # sort="analytics.flights.score",
     )
     nearest_sorted = sorted(nearest, key=_score)
     nearest_sorted = [
@@ -337,11 +315,6 @@ def discover_nearest_airports_for_city(
     )
 
 
-# discover_nearest_airports_for_city.invoke(
-#     {"city_keyword": "billy bishop", "tool_call_id": "manual-run-1"}
-# )
-
-
 @tool
 def evaluate_flight(
     snapshot_id: str,
@@ -352,43 +325,44 @@ def evaluate_flight(
     config: RunnableConfig,
 ):
     """
-    Step 2: Evaluate the current_flight_snapshot by providing its id, a short and concise comment.
-    This comment should reflect your thoughts on the flights found(success or failure), and general direction on how to improve the filter to find a cheaper flight.
-    Parameters:
-    snapshot_id: str
-        The id of the current_flight_snapshot.
-    comment: str
-        A comment on the current_flight_snapshot.
+    Step 2: Evaluate the current_flight_snapshot with a concise comment guiding the next attempt.
     """
-    # print(f"----evaluate_flight: {snapshot_id}----")
     chat_bot_print(f"Reflection: {comment}", is_human_msg=False)
+
     session_info = state.get("fd_session_info") or {}
     system_discovered = session_info.get("system_discovered") or []
-    cur_snapshot = system_discovered[-1]
+    if not system_discovered:
+        return Command(
+            update={
+                "flight_discovery_messages": [
+                    ToolMessage(
+                        content="Error: No current snapshot to evaluate.",
+                        tool_call_id=tool_call_id,
+                    )
+                ]
+            }
+        )
 
-    if (
-        cur_snapshot.get("flights") is not None
-        and cur_snapshot.get("filter_used") is not None
-    ):
+    cur_snapshot = system_discovered[-1]
+    if cur_snapshot.get("flights") is not None and cur_snapshot.get("filter_used") is not None:
         cur_snapshot["comment"] = comment
         return Command(
             update={
                 "fd_session_info": session_info,
                 "flight_discovery_messages": [
                     ToolMessage(
-                        content=f"Comment updated for snapshot: {cur_snapshot}",
+                        content=f"Comment updated for snapshot: {cur_snapshot.get('id', 'unknown')}",
                         tool_call_id=tool_call_id,
                     )
                 ],
             }
         )
     else:
-        print("Error: there is no flights and filter_used in current_flight_snapshot")
         return Command(
             update={
                 "flight_discovery_messages": [
                     ToolMessage(
-                        content=f"Error:No snapshot has flights or/and filter_used equals None. re-run update_filter_and_search_flight to find a cheaper flight.",
+                        content="Error: No flights or filter_used in current snapshot. Re-run update_filter_and_search_flight.",
                         tool_call_id=tool_call_id,
                     )
                 ],
@@ -396,13 +370,14 @@ def evaluate_flight(
         )
 
 
+# ---------------------------
+# Chain
+# ---------------------------
 fd_discovery_tools = [
     update_filter_and_search_flight,
     discover_nearest_airports_for_city,
     evaluate_flight,
-    WorkerCompleteOrEscalate,
-    discover_nearest_airports_for_city,
 ]
-fd_discovery_chain = (
-    fd_prompt_inputs | fd_discovery_prompt | llm.bind_tools(fd_discovery_tools)
-)
+
+# ✅ Gemini: bind tools directly on the Gemini chat model
+fd_discovery_chain = fd_prompt_inputs | fd_discovery_prompt | llm.bind_tools(fd_discovery_tools)

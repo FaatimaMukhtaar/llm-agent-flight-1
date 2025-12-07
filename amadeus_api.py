@@ -13,7 +13,7 @@ import requests
 
 try:
     from dotenv import load_dotenv
-    load_dotenv()
+    load_dotenv(override=True) # <--- Force reload of .env
 except ImportError:
     pass  # dotenv is optional
 
@@ -67,12 +67,13 @@ class AmadeusClient:
         self,
         client_id: Optional[str] = None,
         client_secret: Optional[str] = None,
-        environment: str = "production",
+        environment: Optional[str] = None,
         base_url: Optional[str] = None,
         timeout_seconds: int = 20,
         max_retries: int = 3,
-        base_delay_ms: int = 100,  # Base delay for rate limiting (100ms = 10 TPS)
+        base_delay_ms: int = 100,
     ) -> None:
+
         # Check for pre-obtained access token first
         self._pre_obtained_token = _env("AMADEUS_ACCESS_TOKEN") or _env("AMADEUS_BEARER_TOKEN")
         self._token_expires_at = None
@@ -86,19 +87,29 @@ class AmadeusClient:
                 self._token_expires_at = None
         
         # Only require client credentials if we don't have a pre-obtained token
-        self.client_id = client_id or _env("AMADEUS_CLIENT_ID")
-        self.client_secret = client_secret or _env("AMADEUS_CLIENT_SECRET")
-        self.environment = environment or _env("AMADEUS_ENV", "test") or "test"
-        
+                # Pull credentials from args or env
+        self.client_id = client_id or _env("AMADEUS_API_KEY") or _env("AMADEUS_CLIENT_ID")
+        self.client_secret = client_secret or _env("AMADEUS_API_SECRET") or _env("AMADEUS_CLIENT_SECRET")
+
+        # Decide environment: explicit arg > env var > default "test"
+        # FIX: Ensure it defaults to test robustly
+        env_raw = (environment or _env("AMADEUS_ENV") or "test").lower()
+        if env_raw not in ("test", "production"):
+            env_raw = "test"
+        self.environment = env_raw
+
         # If no pre-obtained token, require client credentials
         if not self._pre_obtained_token and (not self.client_id or not self.client_secret):
             raise RuntimeError(
-                "Missing Amadeus credentials. Either set AMADEUS_ACCESS_TOKEN/AMADEUS_BEARER_TOKEN "
+                "Missing Amadeus credentials. "
+                "Either set AMADEUS_ACCESS_TOKEN/AMADEUS_BEARER_TOKEN "
                 "or set AMADEUS_CLIENT_ID and AMADEUS_CLIENT_SECRET."
             )
 
-        self.base_url = AMADEUS_BASE_URL["production"]
-        self._oauth_url = AMADEUS_OAUTH_URL["production"]
+        # ✅ Use the correct base URL + OAuth URL for the chosen environment
+        self.base_url = base_url or AMADEUS_BASE_URL[self.environment]
+        self._oauth_url = AMADEUS_OAUTH_URL[self.environment]
+
         self._token: Optional[OAuthToken] = None
         self._timeout = timeout_seconds
         self._max_retries = max_retries
@@ -1008,7 +1019,7 @@ def rank_flights(
 # Public convenience helpers to call from tools or chains
 # ----------------------
 def get_amadeus_client() -> AmadeusClient:
-    env = _env("AMADEUS_ENV", "test") or "test"
+    env = "test"  # FORCED TO TEST MODE
     base_url = _env("AMADEUS_BASE_URL")
     return AmadeusClient(environment=env, base_url=base_url)
 
